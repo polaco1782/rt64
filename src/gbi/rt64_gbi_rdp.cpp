@@ -2,6 +2,9 @@
 // RT64
 //
 
+#include <algorithm>
+#include <cmath>
+
 #include "rt64_gbi_rdp.h"
 
 #include "../include/rt64_extended_gbi.h"
@@ -317,275 +320,127 @@ namespace RT64 {
             }
         }
 
+        static float triangleY(uint32_t bits) {
+            const int y = bits & 0x3FFF;
+            return (y - ((y & 0x2000) ? 0x4000 : 0)) * 0.25f;
+        }
+
+        static float triangleFixed(uint32_t bits) {
+            return static_cast<int32_t>(bits) * (1.0f / 65536.0f);
+        }
+
+        // RGBA and STW pairs store the top and bottom halves in different words.
+        static hlslpp::float4 triangleCoefficients(const DisplayList *data, size_t index) {
+            const auto &hi = data[index];
+            const auto &lo = data[index + 2];
+            return { triangleFixed((hi.w0 & 0xFFFF0000) | (lo.w0 >> 16)),
+                triangleFixed((hi.w0 << 16) | (lo.w0 & 0xFFFF)),
+                triangleFixed((hi.w1 & 0xFFFF0000) | (lo.w1 >> 16)),
+                triangleFixed((hi.w1 << 16) | (lo.w1 & 0xFFFF)) };
+        }
+
         DisplayList* decodeTriangles(State* state, DisplayList* triangleData, size_t array_length) {
-            DisplayList* trianglesEnd;
+            DisplayList *trianglesEnd;
             bool overrun;
-
-            const bool texturePerspective = (state->rdp->otherMode.textPersp() == G_TP_PERSP);
-            std::vector<const DisplayList *> &triangles = state->rdp->triPointerBuffer;
+            auto &triangles = state->rdp->triPointerBuffer;
             getTrianglePointers(triangleData, array_length, trianglesEnd, triangles, overrun);
-            size_t vertexCount = triangles.size() * 3;
+            const bool texturePerspective = (state->rdp->otherMode.textPersp() == G_TP_PERSP);
+            auto &pos = state->rdp->triPosWorkBuffer;
+            auto &colors = state->rdp->triColWorkBuffer;
+            auto &texcoords = state->rdp->triTcWorkBuffer;
 
-            std::vector<interop::float4> &posWorkBuffer = state->rdp->triPosWorkBuffer;
-            std::vector<interop::float4> &colorWorkBuffer = state->rdp->triColWorkBuffer;
-            std::vector<interop::float2> &texcoordWorkBuffer = state->rdp->triTcWorkBuffer;
-            setMinSize(posWorkBuffer, vertexCount);
-            setMinSize(colorWorkBuffer, vertexCount);
-            setMinSize(texcoordWorkBuffer, vertexCount);
+            // Each minor edge can cover a trapezoid rather than a triangle.
+            constexpr size_t MaxVertices = 12;
+            setMinSize(pos, MaxVertices);
+            setMinSize(colors, MaxVertices);
+            setMinSize(texcoords, MaxVertices);
 
-            size_t workBufferIndex = 0;
-            uint32_t tile = -1;
-            uint32_t level = -1;
+            for (const DisplayList *data : triangles) {
+                const uint32_t commandId = (data[0].w0 >> 24) & 0x3F;
+                const uint8_t tile = (data[0].w0 >> 16) & 7;
+                const uint8_t level = (data[0].w0 >> 19) & 7;
+                const bool shaded = (commandId & (uint32_t)RDPTriangle::Shaded) != 0;
+                const bool textured = (commandId & (uint32_t)RDPTriangle::Textured) != 0;
+                const bool hasDepth = (commandId & (uint32_t)RDPTriangle::Depth) != 0;
+                const float top = triangleY(data[0].w1);
+                const float middle = triangleY(data[0].w1 >> 16);
+                const float bottom = triangleY(data[0].w0);
+                const float start = std::floor(top);
+                const float majorX = triangleFixed(data[2].w0);
+                const float majorSlope = triangleFixed(data[2].w1);
+                const float upperX = triangleFixed(data[3].w0);
+                const float upperSlope = triangleFixed(data[3].w1);
+                const float lowerX = triangleFixed(data[1].w0);
+                const float lowerSlope = triangleFixed(data[1].w1);
+                const auto majorAt = [&](float y) { return majorX + majorSlope * (y - start); };
 
-            for (const DisplayList* curData : triangles) {
-                uint32_t commandId = (curData[0].w0 >> 24) & 0x3F;
-                // TODO flush when tile and level change
-                tile = (curData[0].w0 >> 16) & 0x7;
-                level = (curData[0].w0 >> 19) & 0x7;
-
-                if (commandId < (uint32_t)RDPTriangle::Base || commandId >(uint32_t)RDPTriangle::MaxValue) {
-                    RT64_LOG_PRINTF("Not a triangle! Got command 0x%02X\n", commandId);
-                }
-
-                bool hasDepth = (commandId & (uint32_t)RDPTriangle::Depth) != 0;
-                bool textured = (commandId & (uint32_t)RDPTriangle::Textured) != 0;
-                bool shaded = (commandId & (uint32_t)RDPTriangle::Shaded) != 0;
-
-                // int flip = (curData[0].w0 >> 23) & 1;
-                // Extract the coords and slopes
-                int16_t ylFixed = (curData[0].w0 & 0x0000FFFF) << 2 >> 2;
-                int16_t ymFixed = (curData[0].w1 >> 16) << 2 >> 2;
-                int16_t yhFixed = (curData[0].w1 & 0x0000FFFF) << 2 >> 2;
-
-                int32_t xlFixed = curData[1].w0;
-                int32_t dxldyFixed = curData[1].w1;
-                int32_t xhFixed = curData[2].w0;
-                int32_t dxhdyFixed = curData[2].w1;
-                int32_t xmFixed = curData[3].w0;
-                int32_t dxmdyFixed = curData[3].w1;
-
-                // Convert from fixed to floating point
-                float yl = ylFixed / 4.0f;
-                float ym = ymFixed / 4.0f;
-                float yh = yhFixed / 4.0f;
-
-                float y1 = yh;
-                float y2 = yl;
-
-                float xl = xlFixed / 65536.0f;
-                float xm = xmFixed / 65536.0f;
-                float xh = xhFixed / 65536.0f;
-
-                float dxldy = dxldyFixed / 65536.0f;
-                float dxmdy = dxmdyFixed / 65536.0f;
-                float dxhdy = dxhdyFixed / 65536.0f;
-
-                // Round yh down (which translates to up on the screen) to the nearest scanline to get the y-coordinate of XM and XH
-                float yFloor = floorf(yh);
-
-                // Calculate the x intercepts of the H and M line
-                float hIntercept = xh - dxhdy * yFloor;
-                float mIntercept = xm - dxmdy * yFloor;
-
-                // Using the equation of the H line, calculate the x coordinate on H at y=yh
-                float x1 = dxhdy * y1 + hIntercept;
-
-                // Using the equation of the H line, calculate the x coordinate on H at y=yl
-                float x2 = dxhdy * y2 + hIntercept;
-
-                // Calculate the x intercept of the L line
-                float l_intercept = x2 - dxldy * y2;
-
-                // Get the third vertex from the inputs
-                float x3 = xl;
-                float y3 = ym;
-
-                posWorkBuffer[workBufferIndex + 0].x = x1;
-                posWorkBuffer[workBufferIndex + 0].y = y1;
-                posWorkBuffer[workBufferIndex + 1].x = x2;
-                posWorkBuffer[workBufferIndex + 1].y = y2;
-                posWorkBuffer[workBufferIndex + 2].x = x3;
-                posWorkBuffer[workBufferIndex + 2].y = y3;
-
-                curData += triangleBaseWords;
-
-                // Calculate y distance from each vertex to the start of the major edge which is used for other coefficients.
-                float dy_1 = y1 - yFloor;
-                float dy_2 = y2 - yFloor;
-                float dy_3 = y3 - yFloor;
-
-                // Get the x coordinate of the point at y=y3 on the opposite edge of the third vertex.
-                float x3_opposite = dxhdy * y3 + hIntercept;
-
-                // Calculate x distance from the point opposite vertex 3 to vertex 3 itself.
-                float dx_3 = x3 - x3_opposite;
-
+                data += triangleBaseWords;
+                hlslpp::float4 color(0.0f), colorDx(0.0f), colorDe(0.0f);
                 if (shaded) {
-                    hlslpp::int4 baseColorFixed{
-                        ((curData[0].w0 >> 16) << 16) | (curData[2].w0 >> 16),
-                        ((curData[0].w0 & 0xFFFF) << 16) | (curData[2].w0 & 0xFFFF),
-                        ((curData[0].w1 >> 16) << 16) | (curData[2].w1 >> 16),
-                        ((curData[0].w1 & 0xFFFF) << 16) | (curData[2].w1 & 0xFFFF)
-                    };
-
-                    hlslpp::int4 colorDxFixed{
-                        ((curData[1].w0 >> 16) << 16) | (curData[3].w0 >> 16),
-                        ((curData[1].w0 & 0xFFFF) << 16) | (curData[3].w0 & 0xFFFF),
-                        ((curData[1].w1 >> 16) << 16) | (curData[3].w1 >> 16),
-                        ((curData[1].w1 & 0xFFFF) << 16) | (curData[3].w1 & 0xFFFF),
-                    };
-
-                    hlslpp::int4 colorDeFixed{
-                        ((curData[4].w0 >> 16) << 16) | (curData[6].w0 >> 16),
-                        ((curData[4].w0 & 0xFFFF) << 16) | (curData[6].w0 & 0xFFFF),
-                        ((curData[4].w1 >> 16) << 16) | (curData[6].w1 >> 16),
-                        ((curData[4].w1 & 0xFFFF) << 16) | (curData[6].w1 & 0xFFFF),
-                    };
-
-                    // dy seems to only be used on edge pixels for anti aliasing purposes
-                    // hlslpp::int4 colorDyFixed {
-                    //     ((curData[5].w0 >> 16)    << 16) | (curData[7].w0 >> 16),
-                    //     ((curData[5].w0 & 0xFFFF) << 16) | (curData[7].w0 & 0xFFFF),
-                    //     ((curData[5].w1 >> 16)    << 16) | (curData[7].w1 >> 16),
-                    //     ((curData[5].w1 & 0xFFFF) << 16) | (curData[7].w1 & 0xFFFF),
-                    // };
-
-                    hlslpp::float4 baseColor = hlslpp::float4(baseColorFixed) * (1.0f / 65536.0f);
-                    hlslpp::float4 colorDx = hlslpp::float4(colorDxFixed) * (1.0f / 65536.0f);
-                    hlslpp::float4 colorDe = hlslpp::float4(colorDeFixed) * (1.0f / 65536.0f);
-                    // hlslpp::float4 colorDy   = hlslpp::float4(colorDyFixed)   * (1.0f / 65536.0f);
-
-                    // Offset the base color (which seems to start at XH) by the distance between YH and the y-coord of XH.
-                    hlslpp::float4 v1Color = baseColor + colorDe * dy_1;
-                    // Use the edge derivative to calculate the color at the middle vertex from the color at the major vertex
-                    hlslpp::float4 v2Color = baseColor + colorDe * dy_2;
-                    // Use the edge derivative to calculate the color at the opposite side of the last vertex from the color at the second vertex
-                    hlslpp::float4 v3OppositeColor = baseColor + colorDe * dy_3;
-                    // Use the x derivative to calculate the color at the last vertex, starting from its opposite point
-                    hlslpp::float4 v3Color = v3OppositeColor + colorDx * dx_3;
-
-                    colorWorkBuffer[workBufferIndex + 0] = v1Color * (1/255.0f);
-                    colorWorkBuffer[workBufferIndex + 1] = v2Color * (1/255.0f);
-                    colorWorkBuffer[workBufferIndex + 2] = v3Color * (1/255.0f);
-
-                    curData += triangleShadeWords;
-                }
-                // No shade coefficients
-                else {
-                    colorWorkBuffer[workBufferIndex + 0] = interop::float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    colorWorkBuffer[workBufferIndex + 1] = interop::float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    colorWorkBuffer[workBufferIndex + 2] = interop::float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    color = triangleCoefficients(data, 0);
+                    colorDx = triangleCoefficients(data, 1);
+                    colorDe = triangleCoefficients(data, 4);
+                    data += triangleShadeWords;
                 }
 
+                hlslpp::float4 stw(0.0f), stwDx(0.0f), stwDe(0.0f);
                 if (textured) {
-                    hlslpp::int3 baseTexcoordFixed{
-                        ((curData[0].w0 >> 16) << 16) | (curData[2].w0 >> 16),
-                        ((curData[0].w0 & 0xFFFF) << 16) | (curData[2].w0 & 0xFFFF),
-                        ((curData[0].w1 >> 16) << 16) | (curData[2].w1 >> 16)
-                    };
-
-                    hlslpp::int3 texcoordDxFixed{
-                        ((curData[1].w0 >> 16) << 16) | (curData[3].w0 >> 16),
-                        ((curData[1].w0 & 0xFFFF) << 16) | (curData[3].w0 & 0xFFFF),
-                        ((curData[1].w1 >> 16) << 16) | (curData[3].w1 >> 16)
-                    };
-
-                    hlslpp::int3 texcoordDeFixed{
-                        ((curData[4].w0 >> 16) << 16) | (curData[6].w0 >> 16),
-                        ((curData[4].w0 & 0xFFFF) << 16) | (curData[6].w0 & 0xFFFF),
-                        ((curData[4].w1 >> 16) << 16) | (curData[6].w1 >> 16)
-                    };
-
-                    // dy seems to only be used on edge pixels for anti aliasing purposes
-                    hlslpp::int3 texcoordDyFixed{
-                        ((curData[5].w0 >> 16) << 16) | (curData[7].w0 >> 16),
-                        ((curData[5].w0 & 0xFFFF) << 16) | (curData[7].w0 & 0xFFFF),
-                        ((curData[5].w1 >> 16) << 16) | (curData[7].w1 >> 16)
-                    };
-
-                    hlslpp::float3 baseTexcoord = hlslpp::float3(baseTexcoordFixed) * (1.0f / 65536.0f);
-                    hlslpp::float3 texcoordDx = hlslpp::float3(texcoordDxFixed) * (1.0f / 65536.0f);
-                    hlslpp::float3 texcoordDe = hlslpp::float3(texcoordDeFixed) * (1.0f / 65536.0f);
-                    hlslpp::float3 texcoordDy = hlslpp::float3(texcoordDyFixed) * (1.0f / 65536.0f);
-
-                    // Same calculations as shade color
-                    float w_base = baseTexcoord[2];
-                    float w1 = w_base + texcoordDe[2] * dy_1;
-                    float w2 = w_base + texcoordDe[2] * dy_2;
-                    float w3_opposite = w_base + texcoordDe[2] * dy_3;
-                    float w3 = w3_opposite + texcoordDx[2] * dx_3;
-
-                    // Repeat the calculations but with perspective correction
-                    hlslpp::float2 v1_texcoord = baseTexcoord.xy + texcoordDe.xy * dy_1;
-                    hlslpp::float2 v2_texcoord = baseTexcoord.xy + texcoordDe.xy * dy_2;
-                    hlslpp::float2 v3_opposite_texcoord = baseTexcoord.xy + texcoordDe.xy * dy_3;
-                    hlslpp::float2 v3_texcoord = v3_opposite_texcoord + texcoordDx.xy * dx_3;
-                    if (texturePerspective) {
-                        posWorkBuffer[workBufferIndex + 0].w = 65536000.0f / w1;
-                        posWorkBuffer[workBufferIndex + 1].w = 65536000.0f / w2;
-                        posWorkBuffer[workBufferIndex + 2].w = 65536000.0f / w3;
-                        texcoordWorkBuffer[workBufferIndex + 0] = (v1_texcoord / w1) * 1024.0f;
-                        texcoordWorkBuffer[workBufferIndex + 1] = (v2_texcoord / w2) * 1024.0f;
-                        texcoordWorkBuffer[workBufferIndex + 2] = (v3_texcoord / w3) * 1024.0f;
-                    }
-                    else {
-                        posWorkBuffer[workBufferIndex + 0].w = 1.0f;
-                        posWorkBuffer[workBufferIndex + 1].w = 1.0f;
-                        posWorkBuffer[workBufferIndex + 2].w = 1.0f;
-                        texcoordWorkBuffer[workBufferIndex + 0] = (v1_texcoord * 1024.0f) / 16384.0f;
-                        texcoordWorkBuffer[workBufferIndex + 1] = (v2_texcoord * 1024.0f) / 16384.0f;
-                        texcoordWorkBuffer[workBufferIndex + 2] = (v3_texcoord * 1024.0f) / 16384.0f;
-                    }
-
-                    curData += triangleTexWords;
-                }
-                // No texture coefficients
-                else {
-                    posWorkBuffer[workBufferIndex + 0].w = 1.0f;
-                    posWorkBuffer[workBufferIndex + 1].w = 1.0f;
-                    posWorkBuffer[workBufferIndex + 2].w = 1.0f;
-                    texcoordWorkBuffer[workBufferIndex + 0] = interop::float2(0.0f, 0.0f);
-                    texcoordWorkBuffer[workBufferIndex + 1] = interop::float2(0.0f, 0.0f);
-                    texcoordWorkBuffer[workBufferIndex + 2] = interop::float2(0.0f, 0.0f);
+                    stw = triangleCoefficients(data, 0);
+                    stwDx = triangleCoefficients(data, 1);
+                    stwDe = triangleCoefficients(data, 4);
+                    data += triangleTexWords;
                 }
 
+                float z = 0.0f, zDx = 0.0f, zDe = 0.0f;
                 if (hasDepth) {
-                    int baseDepthFixed = curData[0].w0;
-                    int depthDxFixed = curData[0].w1;
-                    int depthDeFixed = curData[1].w0;
-                    // dy seems to only be used on edge pixels for anti aliasing purposes
-                    int depthDyFixed = curData[1].w1;
-
-                    float baseDepth = baseDepthFixed * (1.0f / 65536.0f / 32768.0f);
-                    float depthDx = depthDxFixed * (1.0f / 65536.0f / 32768.0f);
-                    float depthDe = depthDeFixed * (1.0f / 65536.0f / 32768.0f);
-                    float depthDy = depthDyFixed * (1.0f / 65536.0f / 32768.0f);
-
-                    // Same calculations as shade color and texcoords
-                    float v1Depth = baseDepth + depthDe * dy_1;
-                    float v2Depth = baseDepth + depthDe * dy_2;
-                    float v3_opposite_depth = baseDepth + depthDe * dy_3;
-                    float v3Depth = v3_opposite_depth + depthDx * dx_3;
-
-                    posWorkBuffer[workBufferIndex + 0].z = v1Depth;
-                    posWorkBuffer[workBufferIndex + 1].z = v2Depth;
-                    posWorkBuffer[workBufferIndex + 2].z = v3Depth;
-
-                    curData += triangleDepthWords;
-                }
-                // No depth coefficients
-                else {
-                    posWorkBuffer[workBufferIndex + 0].z = 0.0f;
-                    posWorkBuffer[workBufferIndex + 1].z = 0.0f;
-                    posWorkBuffer[workBufferIndex + 2].z = 0.0f;
+                    z = triangleFixed(data[0].w0) * (1.0f / 32768.0f);
+                    zDx = triangleFixed(data[0].w1) * (1.0f / 32768.0f);
+                    zDe = triangleFixed(data[1].w0) * (1.0f / 32768.0f);
                 }
 
-                // TODO do more than 1 tri at a time
-                break;
+                size_t vertexCount = 0;
+                const auto append = [&](float x, float y) {
+                    const float dx = x - majorAt(y);
+                    const float dy = y - start;
+                    const auto rgba = (color + colorDe * dy + colorDx * dx) * (1.0f / 255.0f);
+                    const auto tex = stw + stwDe * dy + stwDx * dx;
+                    const float w = tex[2];
+                    const bool perspective = textured && texturePerspective;
+                    const float tcScale = perspective ? (1024.0f / w) : (1024.0f / 16384.0f);
+                    pos[vertexCount] = { x, y, z + zDe * dy + zDx * dx, perspective ? (65536000.0f / w) : 1.0f };
+                    colors[vertexCount] = rgba;
+                    texcoords[vertexCount] = { tex[0] * tcScale, tex[1] * tcScale };
+                    vertexCount++;
+                };
+                const auto band = [&](float y0, float y1, float x0, float x1) {
+                    if (y0 >= y1) {
+                        return;
+                    }
+                    const float h0 = majorAt(y0);
+                    const float h1 = majorAt(y1);
+                    if (h0 != x0) {
+                        append(h0, y0);
+                        append(h1, y1);
+                        append(x0, y0);
+                    }
+                    if (h1 != x1) {
+                        append(x0, y0);
+                        append(h1, y1);
+                        append(x1, y1);
+                    }
+                };
+
+                // YH and YL bound coverage. YM selects which minor edge is
+                // active and can be outside that interval (e.g. clipped skies).
+                const float upperEnd = std::min(middle, bottom);
+                const float lowerStart = std::max(middle, top);
+                band(top, upperEnd, upperX + upperSlope * (top - start), upperX + upperSlope * (upperEnd - start));
+                band(lowerStart, bottom, lowerX + lowerSlope * (lowerStart - middle), lowerX + lowerSlope * (bottom - middle));
+
+                if (vertexCount) {
+                    state->rdp->drawTris(uint32_t(vertexCount / 3), &pos[0][0], &texcoords[0][0], &colors[0][0], tile, level);
+                }
             }
-
-            state->rdp->drawTris(1, &posWorkBuffer.data()[0][0], &texcoordWorkBuffer.data()[0][0], &colorWorkBuffer[0][0], tile, level);
-
             return trianglesEnd;
         }
 
