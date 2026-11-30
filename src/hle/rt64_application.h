@@ -155,6 +155,8 @@ namespace RT64 {
         virtual ~Application();
         SetupResult setup(uint32_t threadId);
         void processDisplayLists(uint8_t *memory, uint32_t dlStartAddress, uint32_t dlEndAddress, bool isHLE);
+        // Submit host-endian RDP words directly, without interpreting a guest GBI list.
+        bool processRecompiledRDP(const uint32_t *words, size_t wordCount);
         void updateScreen();
         void destroyShaderCache();
         void updateMultisampling();

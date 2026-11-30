@@ -518,6 +518,36 @@ namespace RT64 {
         }
     }
 
+    bool Application::processRecompiledRDP(const uint32_t *words, size_t wordCount) {
+        if (!state || state->debuggerInspector.paused || (wordCount && !words) ||
+            (wordCount & 1) || wordCount > (1U << 20) ||
+            interpreter->extendedOpCode || state->rdp->pendingCommandRemainingBytes) {
+            return false;
+        }
+
+        // Require an entire batch of complete LLE commands before changing any state.
+        for (size_t offset = 0; offset < wordCount;) {
+            const uint32_t opcode = (words[offset] >> 24) & 0x3F;
+            const size_t length = size_t(state->rdp->commandWordLengths[opcode]) * 2;
+            if (!length || length > wordCount - offset) {
+                return false;
+            }
+            offset += length;
+        }
+
+        if (wordCount != 0) {
+            // DisplayList is a C++ type, not an alias of the caller's uint32_t array.
+            std::vector<DisplayList> list(wordCount / 2);
+            for (size_t i = 0; i < list.size(); ++i) {
+                list[i].w0 = words[2 * i];
+                list[i].w1 = words[2 * i + 1];
+            }
+            interpreter->processRDPLists(0, list.data(), list.data() + list.size());
+        }
+
+        return true;
+    }
+
     void Application::updateScreen() {
         appWindow->sdlCheckFilterInstallation();
         screenApiProfiler.logAndRestart();
