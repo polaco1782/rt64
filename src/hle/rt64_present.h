@@ -20,6 +20,7 @@ namespace RT64 {
         std::vector<uint8_t> storage;
         std::vector<FramebufferOperation> fbOperations;
         DebuggerFramebuffer debuggerFramebuffer;
+        float nativeAspect = 0.0f;
         bool paused = false;
         uint64_t presentId = 0;
         uint64_t workloadId = 0;

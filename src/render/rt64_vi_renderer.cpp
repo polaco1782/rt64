@@ -23,7 +23,15 @@ namespace RT64 {
         return coordinate * relativeScale;
     }
 
-    inline hlslpp::float2 fromHDtoWindow(hlslpp::float2 coordinate, hlslpp::float2 hdSize, hlslpp::float2 windowSize) {
+    inline hlslpp::float2 fromHDtoWindow(hlslpp::float2 coordinate, hlslpp::float2 hdSize, hlslpp::float2 windowSize, float nativeAspect) {
+        if (nativeAspect > 0.0f) {
+            // Resolve the game's anamorphic projection against a fitted wide
+            // canvas, without stretching to an unrelated (e.g. resized) window.
+            const float width = hdSize.y * nativeAspect;
+            const float scale = std::min(windowSize.x / width, windowSize.y / hdSize.y);
+            const hlslpp::float2 relative = coordinate - hdSize / 2;
+            return windowSize / 2 + relative * hlslpp::float2(width / hdSize.x, 1.0f) * scale;
+        }
         const hlslpp::float2 hdCenter = hdSize / 2;
         const hlslpp::float2 windowCenter = windowSize / 2;
         const hlslpp::float2 relativeCoordinate = { coordinate.x - hdCenter.x, coordinate.y - hdCenter.y };
@@ -69,7 +77,7 @@ namespace RT64 {
 
         RenderViewport viewport;
         RenderRect scissor;
-        getViewportAndScissor(p.swapChain, *p.vi, p.resolutionScale, p.downsamplingScale, p.removeBlackBorders, viewport, scissor);
+        getViewportAndScissor(p.swapChain, *p.vi, p.resolutionScale, p.downsamplingScale, p.removeBlackBorders, viewport, scissor, p.nativeAspect);
         p.commandList->setViewports(viewport);
         p.commandList->setScissors(scissor);
 
@@ -86,7 +94,7 @@ namespace RT64 {
         p.commandList->drawInstanced(3, 1, 0, 0);
     }
 
-    void VIRenderer::getViewportAndScissor(const RenderSwapChain *swapChain, const VI &vi, hlslpp::float2 resolutionScale, uint32_t downsamplingScale, bool removeBlackBorders, RenderViewport &viewport, RenderRect &scissor) {
+    void VIRenderer::getViewportAndScissor(const RenderSwapChain *swapChain, const VI &vi, hlslpp::float2 resolutionScale, uint32_t downsamplingScale, bool removeBlackBorders, RenderViewport &viewport, RenderRect &scissor, float nativeAspect) {
         // We define three different coordinate spaces to work with to translate the VI parameters into the Window.
         //
         // VideoSD: This corresponds to the SD TV Scanline space, which is what the VI natively works on.
@@ -111,13 +119,13 @@ namespace RT64 {
         // Scale all the rectangles to the space of the Window.
         hlslpp::float2 topLeftViewport = fromSDtoHD({ float(viViewRect.x), float(viViewRect.y) }, sdSize, hdSize);
         hlslpp::float2 bottomRightViewport = fromSDtoHD({ float(viViewRect.x + viViewRect.z), float(viViewRect.y + viViewRect.w) }, sdSize, hdSize);
-        topLeftViewport = fromHDtoWindow(topLeftViewport, hdSize, windowSize);
-        bottomRightViewport = fromHDtoWindow(bottomRightViewport, hdSize, windowSize);
+        topLeftViewport = fromHDtoWindow(topLeftViewport, hdSize, windowSize, nativeAspect);
+        bottomRightViewport = fromHDtoWindow(bottomRightViewport, hdSize, windowSize, nativeAspect);
 
         hlslpp::float2 topLeftScissor = fromSDtoHD({ float(viCropRect.x), float(viCropRect.y) }, sdSize, hdSize);
         hlslpp::float2 bottomRightScissor = fromSDtoHD({ float(viCropRect.x + viCropRect.z), float(viCropRect.y + viCropRect.w) }, sdSize, hdSize);
-        topLeftScissor = fromHDtoWindow(topLeftScissor, hdSize, windowSize);
-        bottomRightScissor = fromHDtoWindow(bottomRightScissor, hdSize, windowSize);
+        topLeftScissor = fromHDtoWindow(topLeftScissor, hdSize, windowSize, nativeAspect);
+        bottomRightScissor = fromHDtoWindow(bottomRightScissor, hdSize, windowSize, nativeAspect);
 
         viewport = RenderViewport(topLeftViewport.x, topLeftViewport.y, bottomRightViewport.x - topLeftViewport.x, bottomRightViewport.y - topLeftViewport.y);
         scissor = RenderRect(lround(topLeftScissor.x), lround(topLeftScissor.y), lround(bottomRightScissor.x), lround(bottomRightScissor.y));

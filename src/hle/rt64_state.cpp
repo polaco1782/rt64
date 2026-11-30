@@ -1837,7 +1837,7 @@ namespace RT64 {
         clearExtended();
     }
     
-    void State::updateScreen(const VI &newVI, bool fromEarlyPresent) {
+    void State::updateScreen(const VI &newVI, bool fromEarlyPresent, float nativeAspect, bool forcePresent) {
         // If the debugger has paused the plugin, keep submitting the last workload and screen VI for rendering and a present event.
         if (debuggerInspector.paused && !fromEarlyPresent) {
             if (ext.userConfig->developerMode) {
@@ -1950,9 +1950,10 @@ namespace RT64 {
         }
         
         // We only push a new present event to the timeline when it's necessary.
-        if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade) {
+        if (fromEarlyPresent || viDifferent || fbChangesMade || screenChangesMade || forcePresent) {
             // Push a new renderer event to the timeline for presenting this VI.
             present.screenVI = newVI;
+            present.nativeAspect = nativeAspect;
             advancePresent(present, false);
             ext.presentQueue->advanceToNextPresent();
 

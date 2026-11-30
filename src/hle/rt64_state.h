@@ -162,7 +162,9 @@ namespace RT64 {
         void fullSyncFramebufferPairTiles(Workload &workload, FramebufferPair &fbPair, uint32_t &loadOpCursor, uint32_t &rdpTileCursor);
         void listProcessBegin();
         void listProcessEnd();
-        void updateScreen(const VI &newVI, bool fromEarlyPresent);
+        // A nonzero nativeAspect is supplied by a host whose guest camera already
+        // projected an anamorphic image. It changes VI presentation, not geometry.
+        void updateScreen(const VI &newVI, bool fromEarlyPresent, float nativeAspect = 0.0f, bool forcePresent = false);
         void updateMultisampling();
         void inspect();
         void advanceWorkload(Workload &workload, bool paused);
